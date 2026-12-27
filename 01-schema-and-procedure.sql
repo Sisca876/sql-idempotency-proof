@@ -37,7 +37,15 @@ CREATE PROCEDURE dbo.PlaceOrderIdempotent
 AS
 BEGIN
     SET NOCOUNT ON;
-    SET XACT_ABORT ON;
+    -- Deliberately OFF, not ON: with XACT_ABORT ON, the expected 2627
+    -- duplicate-key error dooms the transaction (XACT_STATE() = -1),
+    -- leaving only a full ROLLBACK -- which SQL Server forbids inside
+    -- INSERT...EXEC (Msg 3915, "Cannot use the ROLLBACK statement
+    -- within an INSERT-EXEC statement"). Callers that capture the
+    -- result with INSERT #Result EXEC ... would break on every replay.
+    -- With OFF, 2627 is statement-terminating, the transaction stays
+    -- committable, and the CATCH below can roll back to a savepoint.
+    SET XACT_ABORT OFF;
 
     IF @IdempotencyKey IS NULL OR LEN(@IdempotencyKey) = 0
         THROW 50001, 'IdempotencyKey is required.', 1;
@@ -46,7 +54,17 @@ BEGIN
         HASHBYTES('SHA2_256', CONCAT(@AccountId, N':', @AmountCents));
 
     BEGIN TRY
+        -- Owns its transaction: call it outside an explicit caller
+        -- transaction. (Inside one, BEGIN/COMMIT only move @@TRANCOUNT
+        -- and the savepoint rollback still undoes just this procedure's
+        -- writes, but the claim is not durable until the caller commits,
+        -- which weakens the replay guarantee.)
         BEGIN TRANSACTION;
+        -- Savepoint before any write: the CATCH rolls back to here
+        -- (undoing only this procedure's writes) and then COMMITs the
+        -- now-empty transaction. A savepoint rollback is legal inside
+        -- INSERT...EXEC; a full ROLLBACK is not (Msg 3915).
+        SAVE TRANSACTION PlaceOrderClaim;
 
         -- Atomic claim. If a concurrent twin already claimed this key,
         -- this INSERT blocks on the unique index, then raises 2627
@@ -68,15 +86,37 @@ BEGIN
         SELECT @OrderId AS OrderId, CAST(0 AS bit) AS WasReplay;
     END TRY
     BEGIN CATCH
-        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        DECLARE @ErrorNumber int = ERROR_NUMBER();
 
-        -- 2627 = unique constraint violation: this key was already claimed.
-        IF ERROR_NUMBER() <> 2627 THROW;
+        IF XACT_STATE() = 1
+        BEGIN
+            -- Undo only this procedure's writes, then close the
+            -- transaction. Never a bare ROLLBACK here: it raises
+            -- Msg 3915 for INSERT...EXEC callers (see XACT_ABORT note).
+            ROLLBACK TRANSACTION PlaceOrderClaim;
+            COMMIT TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = -1
+            -- Doomed transaction (e.g. a fatal error, not the expected
+            -- 2627): only a full rollback is possible. INSERT...EXEC
+            -- callers surface Msg 3915 instead of the original error;
+            -- that path is unrecoverable by design, so it stays loud.
+            ROLLBACK TRANSACTION;
+
+        -- 2627 = unique constraint violation, 2601 = unique index
+        -- violation: this key was already claimed by a concurrent
+        -- or earlier call. Anything else is a real failure.
+        IF @ErrorNumber NOT IN (2627, 2601) THROW;
 
         DECLARE @StoredHash binary(32), @StoredOrderId int;
         SELECT @StoredHash = RequestHash, @StoredOrderId = OrderId
         FROM dbo.IdempotencyKeys
         WHERE AccountId = @AccountId AND IdempotencyKey = @IdempotencyKey;
+
+        IF @StoredHash IS NULL
+            -- The winner's row vanished (cleanup raced us): the caller
+            -- can safely retry the whole operation with the same key.
+            THROW 50003, 'IdempotencyKey claim disappeared; retry.', 1;
 
         IF @StoredHash <> @RequestHash
             THROW 50002, 'IdempotencyKey reused with a different request.', 1;
