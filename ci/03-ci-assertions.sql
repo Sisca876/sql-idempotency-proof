@@ -31,6 +31,20 @@ BEGIN CATCH
     IF ERROR_NUMBER() <> 50002 THROW;
 END CATCH;
 
+-- 3b) Regression (Msg 3915): mismatch through INSERT...EXEC must also
+-- surface 50002, not "Cannot use the ROLLBACK statement within an
+-- INSERT-EXEC statement". The replay in step 2 already covers the
+-- duplicate-key path through INSERT...EXEC; this covers the reject path.
+BEGIN TRY
+    INSERT #Result EXEC dbo.PlaceOrderIdempotent
+        @AccountId = 4201, @IdempotencyKey = N'ci-order-1', @AmountCents = 9999;
+    THROW 51009, 'FAIL: INSERT-EXEC mismatch was not rejected', 1;
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 50002 THROW;
+END CATCH;
+DELETE #Result;
+
 -- 4) Same key under a different account is a different operation.
 INSERT #Result EXEC dbo.PlaceOrderIdempotent
     @AccountId = 4202, @IdempotencyKey = N'ci-order-1', @AmountCents = 5000;
