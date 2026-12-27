@@ -62,8 +62,8 @@ BEGIN
         BEGIN TRANSACTION;
         -- Savepoint before any write: the CATCH rolls back to here
         -- (undoing only this procedure's writes) and then COMMITs the
-        -- now-empty transaction. A savepoint rollback is legal inside
-        -- INSERT...EXEC; a full ROLLBACK is not (Msg 3915).
+        -- now-empty transaction. Any ROLLBACK, even to a savepoint, is illegal inside
+        -- INSERT...EXEC (Msg 3915), so the duplicate path skips it.
         SAVE TRANSACTION PlaceOrderClaim;
 
         -- Atomic claim. If a concurrent twin already claimed this key,
@@ -90,8 +90,8 @@ BEGIN
 
         IF XACT_STATE() = 1
         BEGIN
-            -- Undo only this procedure's writes, then close the
-            -- transaction. Never a bare ROLLBACK here: it raises
+            -- Duplicate claim (2627/2601): the failed INSERT wrote
+            -- nothing, so skip ROLLBACK entirely -- any ROLLBACK raises
             -- Msg 3915 for INSERT...EXEC callers (see XACT_ABORT note).
             IF @ErrorNumber NOT IN (2627, 2601) ROLLBACK TRANSACTION PlaceOrderClaim;
             COMMIT TRANSACTION;
