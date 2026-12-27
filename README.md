@@ -8,7 +8,7 @@ Companion scripts for the proposed SQLShack article
 | File | What it shows |
 |---|---|
 | `00-naive-bug-repro.sql` | Check-then-insert (`IF NOT EXISTS` … `INSERT`) duplicating an order under two concurrent sessions |
-| `01-schema-and-procedure.sql` | `Orders` + `IdempotencyKeys` with `UNIQUE (AccountId, IdempotencyKey)`, and `dbo.PlaceOrderIdempotent`: atomic claim, replay on duplicate, reject on hash mismatch; `XACT_ABORT OFF` + savepoint rollback so `INSERT...EXEC` callers don't hit Msg 3915 on replay |
+| `01-schema-and-procedure.sql` | `Orders` + `IdempotencyKeys` with `UNIQUE (AccountId, IdempotencyKey)`, and `dbo.PlaceOrderIdempotent`: atomic claim, replay on duplicate, reject on hash mismatch; `XACT_ABORT OFF` + no ROLLBACK on the duplicate path, so `INSERT...EXEC` callers don't hit Msg 3915 on replay (any ROLLBACK, even to a savepoint, raises it; the failed claim INSERT wrote nothing, so there is nothing to undo) |
 | `02-test-scenarios.sql` | First call, replay, mismatch rejection, per-account scope, final row counts |
 | `model_test.py` | Executable logic model of the same contract (claim/replay/mismatch/scope/20-way race), run and passing |
 | `ci/03-ci-assertions.sql` | Assertions that `THROW` on any contract violation (first call, replay, mismatch `50002`, account scope, empty key `50001`, row counts) |
