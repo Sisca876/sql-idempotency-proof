@@ -93,7 +93,7 @@ BEGIN
             -- Undo only this procedure's writes, then close the
             -- transaction. Never a bare ROLLBACK here: it raises
             -- Msg 3915 for INSERT...EXEC callers (see XACT_ABORT note).
-            ROLLBACK TRANSACTION PlaceOrderClaim;
+            IF @ErrorNumber NOT IN (2627, 2601) ROLLBACK TRANSACTION PlaceOrderClaim;
             COMMIT TRANSACTION;
         END
         ELSE IF XACT_STATE() = -1
