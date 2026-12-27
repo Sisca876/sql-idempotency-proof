@@ -1,0 +1,107 @@
+name: SQL Server demo
+
+# Runs the article's T-SQL on a real SQL Server 2022 instance:
+# the naive check-then-insert bug (2 orders), the idempotent procedure
+# assertions, and a 10-way concurrent-duplicate race (exactly 1 order).
+# Any failed assertion makes sqlcmd exit non-zero (-b) and fails the job.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sql-server:
+    # Pinned: the mssql-tools18 install below uses the Ubuntu 24.04
+    # Microsoft package repository.
+    runs-on: ubuntu-24.04
+    env:
+      # CI-only throwaway credential for the ephemeral service container.
+      # Never reuse this password anywhere else.
+      SQLCMDPASSWORD: "Ci-Only!Passw0rd#2026"
+      SQLCMD: /opt/mssql-tools18/bin/sqlcmd
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "Ci-Only!Passw0rd#2026"
+          MSSQL_PID: "Developer"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Ci-Only!Passw0rd#2026' -C -Q 'SELECT 1' -b -o /dev/null"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Logic model test (no SQL Server needed)
+        run: python3 model_test.py
+
+      - name: Install sqlcmd (mssql-tools18)
+        run: |
+          curl -sSL --retry 3 -O https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm packages-microsoft-prod.deb
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18 unixodbc-dev
+          "$SQLCMD" -? | head -n 1
+
+      - name: Wait for SQL Server and create demo database
+        run: |
+          for i in $(seq 1 30); do
+            if "$SQLCMD" -S localhost,1433 -U sa -C -b -Q "SELECT 1" -o /dev/null 2>/dev/null; then
+              echo "SQL Server is up after $i attempt(s)"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "SQL Server did not become ready" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          "$SQLCMD" -S localhost,1433 -U sa -C -b \
+            -Q "IF DB_ID(N'IdempotencyDemo') IS NULL CREATE DATABASE IdempotencyDemo;"
+          "$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo \
+            -Q "SELECT @@VERSION;"
+
+      - name: Reproduce the naive bug (two sessions, expect 2 orders)
+        run: |
+          run_file() {
+            "$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo -i "$1"
+          }
+          run_file ci/naive-setup.sql
+          run_file ci/naive-session-a.sql &
+          a_pid=$!
+          sleep 2
+          run_file ci/naive-session-b.sql
+          wait "$a_pid"
+          count="$("$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo \
+            -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.NaiveOrders;" | tr -d ' \r')"
+          echo "NaiveOrders rows: $count"
+          [ "$count" = "2" ] || { echo "FAIL: naive bug should duplicate to 2 orders" >&2; exit 1; }
+          echo "PASS: check-then-insert duplicated the order (the bug)"
+
+      - name: Apply schema + procedure
+        run: |
+          "$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo \
+            -i 01-schema-and-procedure.sql
+
+      - name: Run article scenarios
+        run: |
+          "$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo \
+            -i 02-test-scenarios.sql
+
+      - name: Run CI assertions (fail the job on any contract violation)
+        run: |
+          "$SQLCMD" -S localhost,1433 -U sa -C -b -d IdempotencyDemo \
+            -i ci/03-ci-assertions.sql
+
+      - name: Concurrent-duplicate race (10 sessions, exactly 1 order)
+        run: bash ci/race.sh 10
